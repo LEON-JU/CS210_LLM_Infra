@@ -1,0 +1,62 @@
+# Runtime outputs
+output/
+**/output/
+**/outputs/
+**/run_outputs/
+**/offline_*output*/
+**/offline_*logs*/
+**/*_log.log
+**/*.log
+
+# Python caches and local tooling
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Python packaging and virtual environments
+*.egg-info/
+build/
+dist/
+.eggs/
+.venv/
+venv/
+env/
+
+# Native build artifacts
+*.so
+*.o
+*.a
+*.dylib
+*.dll
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+Makefile.tmp
+
+# MLPerf LoadGen generated artifacts
+loadgen/build/
+loadgen/generated/
+loadgen/mlperf_conf.h
+loadgen/mlperf_loadgen*.so
+loadgen/mlcommons_loadgen.egg-info/
+
+# Local Docker/runtime files
+.docker_env
+server_log.log
+offline_accuracy_log.log
+offline_performance_log.log
+
+# Large local assets
+models/
+model/
+datasets/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
