@@ -6,6 +6,8 @@ output/
 **/offline_*output*/
 **/offline_*logs*/
 **/quant_results/
+**/experiments/quant_compare/results/
+**/experiments/quant_compare/manifests/*.json
 **/*_log.log
 **/*.log
 

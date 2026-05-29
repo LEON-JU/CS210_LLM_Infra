@@ -280,7 +280,12 @@ class SUT:
             or quantization_config.get("_load_in_4bit")
             or quantization_config.get("load_in_8bit")
             or quantization_config.get("_load_in_8bit")
+            or quantization_config.get("quant_method") == "gptq"
         )
+
+    def _is_gptq_checkpoint(self, config):
+        quantization_config = getattr(config, "quantization_config", None) or {}
+        return quantization_config.get("quant_method") == "gptq"
 
     def _build_two_gpu_device_map(self, config):
         num_layers = getattr(config, "num_hidden_layers", None)
@@ -879,15 +884,45 @@ class SUT:
                 load_kwargs["device_map"] = device_map
             if self.parallel_mode == "tensor":
                 load_kwargs["tp_plan"] = "auto"
-            if quantization_config is None and not getattr(config, "quantization_config", None):
+            if self._is_gptq_checkpoint(config):
+                try:
+                    from auto_gptq import AutoGPTQForCausalLM
+                except Exception as exc:
+                    raise RuntimeError(
+                        "Loading a GPTQ checkpoint requires auto_gptq in the current environment."
+                    ) from exc
+
+                gptq_load_kwargs = {
+                    "trust_remote_code": True,
+                    "local_files_only": local_files_only,
+                    "use_safetensors": True,
+                    "low_cpu_mem_usage": True,
+                    "disable_exllama": True,
+                    "disable_exllamav2": True,
+                }
+                if device_map is not None:
+                    gptq_load_kwargs["device_map"] = device_map
+                self.model = AutoGPTQForCausalLM.from_quantized(
+                    model_path,
+                    **gptq_load_kwargs,
+                ).model
+            elif quantization_config is None and not getattr(config, "quantization_config", None):
                 load_kwargs["torch_dtype"] = self.amp_dtype
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    model_path,
+                    **load_kwargs,
+                )
             elif quantization_config is not None:
                 load_kwargs["quantization_config"] = quantization_config
-
-            self.model = AutoModelForCausalLM.from_pretrained(
-                model_path,
-                **load_kwargs,
-            )
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    model_path,
+                    **load_kwargs,
+                )
+            else:
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    model_path,
+                    **load_kwargs,
+                )
             stage_bar.update(1)
 
             self.device = torch.device(self.device)
