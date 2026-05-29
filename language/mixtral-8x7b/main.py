@@ -5,6 +5,7 @@ import os
 import logging
 import sys
 from SUT import SUT, SUTServer
+from vllm_backend import VLLMSUT
 
 sys.path.insert(0, os.getcwd())
 
@@ -49,6 +50,20 @@ def get_args():
         choices=["cpu", "cuda:0"],
         default="cpu",
         help="Input/primary device. With explicit two-GPU Mixtral mapping, model layers still use cuda:0 and cuda:1.",
+    )
+    parser.add_argument(
+        "--gpu-placement",
+        type=str,
+        choices=["single", "split2"],
+        default="split2",
+        help="GPU placement strategy for the transformers SUT: single GPU on cuda:0 or a two-GPU layer split across cuda:0 and cuda:1.",
+    )
+    parser.add_argument(
+        "--parallel-mode",
+        type=str,
+        choices=["layer", "tensor", "expert"],
+        default="layer",
+        help="Model parallel mode for the transformers SUT. layer uses explicit device_map sharding, tensor requests native transformers tp_plan='auto', expert splits Mixtral experts across two GPUs.",
     )
     parser.add_argument(
         "--audit-conf",
@@ -97,6 +112,38 @@ def get_args():
         default="flash_attention_2",
         help="Attention implementation to use when loading the model.",
     )
+    parser.add_argument(
+        "--quantization",
+        type=str,
+        choices=["none", "bnb-4bit", "bnb-8bit"],
+        default="none",
+        help="Optional bitsandbytes quantization mode for model loading.",
+    )
+    parser.add_argument(
+        "--backend",
+        type=str,
+        choices=["transformers", "vllm"],
+        default="transformers",
+        help="Inference backend. Defaults to the existing transformers-based SUT.",
+    )
+    parser.add_argument(
+        "--vllm-tensor-parallel-size",
+        type=int,
+        default=None,
+        help="vLLM tensor parallel size. Defaults to the number of visible CUDA GPUs.",
+    )
+    parser.add_argument(
+        "--vllm-gpu-memory-utilization",
+        type=float,
+        default=0.9,
+        help="vLLM gpu_memory_utilization setting.",
+    )
+    parser.add_argument(
+        "--vllm-max-model-len",
+        type=int,
+        default=None,
+        help="Optional vLLM max_model_len override.",
+    )
 
     args = parser.parse_args()
     return args
@@ -132,17 +179,36 @@ def main():
     log_settings.log_output = log_output_settings
     log_settings.enable_trace = args.enable_log_trace
 
-    sut_cls = sut_map[args.scenario.lower()]
+    if args.backend == "vllm":
+        if args.scenario.lower() != "offline":
+            raise ValueError("The vLLM backend is currently implemented for Offline scenario only.")
+        sut_cls = VLLMSUT
+    else:
+        sut_cls = sut_map[args.scenario.lower()]
 
-    sut = sut_cls(
-        model_path=args.model_path,
-        dtype=args.dtype,
-        batch_size=args.batch_size,
-        dataset_path=args.dataset_path,
-        total_sample_count=args.total_sample_count,
-        device=args.device,
-        attn_implementation=args.attn_implementation,
-    )
+    sut_kwargs = {
+        "model_path": args.model_path,
+        "dtype": args.dtype,
+        "batch_size": args.batch_size,
+        "dataset_path": args.dataset_path,
+        "total_sample_count": args.total_sample_count,
+        "device": args.device,
+        "gpu_placement": args.gpu_placement,
+        "parallel_mode": args.parallel_mode,
+        "attn_implementation": args.attn_implementation,
+        "quantization": None if args.quantization == "none" else args.quantization,
+        "output_log_dir": args.output_log_dir,
+    }
+    if args.backend == "vllm":
+        sut_kwargs.update(
+            {
+                "vllm_tensor_parallel_size": args.vllm_tensor_parallel_size,
+                "vllm_gpu_memory_utilization": args.vllm_gpu_memory_utilization,
+                "vllm_max_model_len": args.vllm_max_model_len,
+            }
+        )
+
+    sut = sut_cls(**sut_kwargs)
 
     # Start sut before loadgen starts
     sut.start()

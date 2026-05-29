@@ -7,18 +7,22 @@ cd "${SCRIPT_DIR}"
 
 CHECKPOINT_PATH="${CHECKPOINT_PATH:-/root/autodl-fs/model}"
 DATASET_PATH="${DATASET_PATH:-/root/autodl-fs/datasets/mixtral-8x7b/09292024_mixtral_15k_mintoken2_v1.pkl}"
-OUTPUT_LOG_DIR="${OUTPUT_LOG_DIR:-offline_performance_loadgen_logs}"
+RESULTS_ROOT="${RESULTS_ROOT:-${SCRIPT_DIR}/quant_results}"
+OUTPUT_LOG_DIR="${OUTPUT_LOG_DIR:-${RESULTS_ROOT}/offline_performance_loadgen_logs_batchsize64_2gpu}"
 TOTAL_SAMPLE_COUNT="${TOTAL_SAMPLE_COUNT:-64}"
 BATCH_SIZE="${BATCH_SIZE:-64}"
 DTYPE="${DTYPE:-bfloat16}"
 # This is the input/primary device, not the full model placement.
 # The model itself is split across cuda:0 and cuda:1 by SUT.py's explicit device_map.
 INPUT_DEVICE="${INPUT_DEVICE:-${DEVICE:-cuda:0}}"
-ATTN_IMPLEMENTATION="${ATTN_IMPLEMENTATION:-flash_attention_2}"
+ATTN_IMPLEMENTATION="${ATTN_IMPLEMENTATION:-sdpa}"
+QUANTIZATION="${QUANTIZATION:-none}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+LOG_FILE="${LOG_FILE:-${RESULTS_ROOT}/offline_performance_log.log}"
 
-mkdir -p "${OUTPUT_LOG_DIR}"
+mkdir -p "${RESULTS_ROOT}" "${OUTPUT_LOG_DIR}"
 
-python3 -u main.py \
+"${PYTHON_BIN}" -u main.py \
 	--scenario Offline \
 	--model-path "${CHECKPOINT_PATH}" \
 	--user-conf user.conf \
@@ -29,4 +33,5 @@ python3 -u main.py \
 	--dtype "${DTYPE}" \
 	--device "${INPUT_DEVICE}" \
 	--attn-implementation "${ATTN_IMPLEMENTATION}" \
-	2>&1 | tee offline_performance_log.log
+	--quantization "${QUANTIZATION}" \
+	2>&1 | tee "${LOG_FILE}"

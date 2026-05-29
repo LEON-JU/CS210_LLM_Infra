@@ -1,6 +1,7 @@
 import random
 import os
 import time
+import hashlib
 import numpy as np
 import torch
 from datasets import load_dataset, load_from_disk
@@ -19,6 +20,15 @@ from tqdm.auto import tqdm
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("Llama-70B-Dataset")
+
+
+def build_query_cache_path(query_id_list):
+    query_id_list = query_id_list or []
+    query_key = ",".join(str(i) for i in query_id_list)
+    query_hash = hashlib.sha1(query_key.encode("utf-8")).hexdigest()[:16]
+    batch_size = len(query_id_list)
+    first_query_id = query_id_list[0] if query_id_list else "empty"
+    return f"run_outputs/q{first_query_id}_n{batch_size}_{query_hash}.pkl"
 
 
 class Dataset:
@@ -135,8 +145,7 @@ class Dataset:
         # Save outputs
         if not os.path.exists("run_outputs"):
             os.makedirs("run_outputs")
-        fname = "q" + "_".join([str(i) for i in query_id_list])
-        fname = f"run_outputs/{fname}.pkl"
+        fname = build_query_cache_path(query_id_list)
         with open(fname, mode="wb") as f:
             d = {"query_ids": query_id_list, "outputs": aux_seq}
             print(f"Saving outputs to {fname}")

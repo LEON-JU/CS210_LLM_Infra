@@ -7,3 +7,4 @@ sentencepiece==0.2.0
 accelerate==1.2.1
 pybind11==2.10.4
 tqdm==4.67.1
+bitsandbytes==0.45.0

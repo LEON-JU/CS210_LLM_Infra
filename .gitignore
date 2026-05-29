@@ -5,6 +5,7 @@ output/
 **/run_outputs/
 **/offline_*output*/
 **/offline_*logs*/
+**/quant_results/
 **/*_log.log
 **/*.log
 

@@ -8,7 +8,8 @@ cd "${SCRIPT_DIR}"
 CHECKPOINT_PATH="${CHECKPOINT_PATH:-/root/autodl-fs/model}"
 DATASET_PATH="${DATASET_PATH:-/root/autodl-fs/datasets/mixtral-8x7b/09292024_mixtral_15k_mintoken2_v1.pkl}"
 SOURCE_DATASET_PATH="${SOURCE_DATASET_PATH:-${DATASET_PATH}}"
-OUTPUT_ROOT="${OUTPUT_ROOT:-/root/mixtral-8x7b/offline_accuracy_output_bs64_subset642}"
+RESULTS_ROOT="${RESULTS_ROOT:-${SCRIPT_DIR}/quant_results}"
+OUTPUT_ROOT="${OUTPUT_ROOT:-${RESULTS_ROOT}/offline_accuracy_output_bs64_subset642}"
 OUTPUT_LOG_DIR="${OUTPUT_LOG_DIR:-${OUTPUT_ROOT}/loadgen_logs}"
 TOTAL_SAMPLE_COUNT="${TOTAL_SAMPLE_COUNT:-642}"
 BATCH_SIZE="${BATCH_SIZE:-64}"
@@ -18,10 +19,11 @@ DTYPE="${DTYPE:-bfloat16}"
 # This is the input/primary device, not the full model placement.
 # The model itself is split across cuda:0 and cuda:1 by SUT.py's explicit device_map.
 INPUT_DEVICE="${INPUT_DEVICE:-${DEVICE:-cuda:0}}"
-ATTN_IMPLEMENTATION="${ATTN_IMPLEMENTATION:-flash_attention_2}"
+ATTN_IMPLEMENTATION="${ATTN_IMPLEMENTATION:-sdpa}"
+QUANTIZATION="${QUANTIZATION:-none}"
 PYTHON_BIN="${PYTHON_BIN:-/root/miniconda3/envs/mixtral-fa2/bin/python}"
 
-mkdir -p "${OUTPUT_ROOT}/run_outputs" "${OUTPUT_LOG_DIR}"
+mkdir -p "${RESULTS_ROOT}" "${OUTPUT_ROOT}/run_outputs" "${OUTPUT_LOG_DIR}"
 cd "${OUTPUT_ROOT}"
 DATASET_PATH="${OUTPUT_ROOT}/subset_${TOTAL_SAMPLE_COUNT}_seed${SUBSET_SEED}.pkl"
 
@@ -29,7 +31,9 @@ DATASET_PATH="${OUTPUT_ROOT}/subset_${TOTAL_SAMPLE_COUNT}_seed${SUBSET_SEED}.pkl
 import importlib
 import sys
 
-required = ["torch", "transformers", "flash_attn", "mlperf_loadgen"]
+required = ["torch", "transformers", "mlperf_loadgen"]
+if "${ATTN_IMPLEMENTATION}" == "flash_attention_2":
+    required.append("flash_attn")
 missing = []
 for module_name in required:
     try:
@@ -90,6 +94,7 @@ PY
 	--dtype "${DTYPE}" \
 	--device "${INPUT_DEVICE}" \
 	--attn-implementation "${ATTN_IMPLEMENTATION}" \
+	--quantization "${QUANTIZATION}" \
 	2>&1 | tee "${OUTPUT_ROOT}/offline_accuracy_log.log"
 
 "${PYTHON_BIN}" - <<'PY'

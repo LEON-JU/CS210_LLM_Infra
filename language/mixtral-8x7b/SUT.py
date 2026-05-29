@@ -1,14 +1,23 @@
 import os
+import json
 import time
+import csv
 import numpy as np
 import array
+import subprocess
+import shutil
 import torch
+import torch.nn.functional as F
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 from torch.nn.functional import pad
 from torch.utils.data import DataLoader
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
     AutoTokenizer,
+    BitsAndBytesConfig,
     LogitsProcessor,
     LogitsProcessorList,
 )
@@ -24,9 +33,10 @@ from tqdm.auto import tqdm
 import logging
 from typing import TYPE_CHECKING, Optional, List
 from pathlib import Path
+from types import MethodType
 
 import mlperf_loadgen as lg
-from dataset import Dataset
+from dataset import Dataset, build_query_cache_path
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("Mixtral-8x7B-Instruct-v0.1")
@@ -89,7 +99,7 @@ class FirstTokenStreamer(BaseStreamer):
     """Streams first tokens to a 'holder'"""
 
     def __init__(
-        self, first_token, tokens_cache=[], is_first_token=True, response_ids=[]
+        self, first_token, tokens_cache=None, is_first_token=True, response_ids=None
     ):
         """Response ids added to 'sign' the first token"""
 
@@ -97,15 +107,21 @@ class FirstTokenStreamer(BaseStreamer):
         self.is_first_token = is_first_token
 
         # Cache for subsequent generated tokens
-        self.tokens_cache = tokens_cache
+        self.response_ids = response_ids or []
+        batch_size = max(len(self.response_ids), 1)
+        if tokens_cache is None:
+            self.tokens_cache = [[] for _ in range(batch_size)]
+        else:
+            self.tokens_cache = tokens_cache
 
-        self.response_ids = response_ids
+        if isinstance(self.is_first_token, bool):
+            self.is_first_token = [self.is_first_token] * batch_size
 
         # The first tokens sent to the streamer are actually the input prompts
         self.is_prompt = True
 
     def put(self, value):
-        """Caches the tokens as they're generated. Assumes bs=1"""
+        """Caches the tokens as they're generated."""
 
         # Prompts are streamed first so we need to skip the first time value
         # that arrives
@@ -113,16 +129,28 @@ class FirstTokenStreamer(BaseStreamer):
             self.is_prompt = False
             return
 
-        value = value.item()
-        if self.is_first_token:
+        if isinstance(value, torch.Tensor):
+            if value.dim() == 0:
+                step_tokens = [value.item()]
+            else:
+                step_tokens = value.detach().cpu().tolist()
+        else:
+            step_tokens = list(value)
 
-            # Add generated first token together with its query response_id to
-            # first tokens queue
-            self.first_token.put((value, self.response_ids[0]))
+        if step_tokens and isinstance(step_tokens[0], list):
+            flat_tokens = []
+            for row in step_tokens:
+                flat_tokens.extend(row)
+            step_tokens = flat_tokens
 
-            self.is_first_token = False
+        for idx, token in enumerate(step_tokens[: len(self.response_ids)]):
+            if self.is_first_token[idx]:
+                # Add generated first token together with its query response_id to
+                # first tokens queue
+                self.first_token.put((token, self.response_ids[idx]))
+                self.is_first_token[idx] = False
 
-        self.tokens_cache.append(value)
+            self.tokens_cache[idx].append(token)
 
     def end(self):
         pass
@@ -137,6 +165,8 @@ class SUT:
         model_path=None,
         dtype="bfloat16",
         device="cpu",
+        gpu_placement="split2",
+        parallel_mode="layer",
         batch_size=None,
         total_sample_count=24576,
         dataset_path=None,
@@ -145,13 +175,30 @@ class SUT:
         # prior session was killed partway through
         workers=1,
         attn_implementation="flash_attention_2",
+        quantization=None,
+        output_log_dir=None,
     ):
 
         self.model_path = model_path or "mistralai/Mixtral-8x7B-Instruct-v0.1"
         self.device = device
+        self.gpu_placement = gpu_placement
+        self.parallel_mode = parallel_mode
         self.total_sample_count = total_sample_count
         self._is_local_model = Path(self.model_path).exists()
         self.attn_implementation = attn_implementation
+        self.quantization = quantization
+        self.output_log_dir = Path(output_log_dir or "output-logs")
+        self._is_prequantized_model = self._detect_prequantized_model()
+        self._gpu_profiler_enabled = (
+            "cuda" in self.device and os.getenv("MIXTRAL_GPU_PROFILER", "1") != "0"
+        )
+        self._gpu_profiler_interval_sec = float(
+            os.getenv("MIXTRAL_GPU_PROFILER_INTERVAL_SEC", "1.0")
+        )
+        self._gpu_profiler_thread = None
+        self._gpu_profiler_stop_event = threading.Event()
+        self._gpu_profiler_samples = []
+        self._gpu_profile_dir = self.output_log_dir / "gpu_profile"
 
         if not batch_size:
             if device == "cpu":
@@ -173,9 +220,14 @@ class SUT:
 
         if "cuda" in self.device:
             assert torch.cuda.is_available(), "torch gpu is not available, exiting..."
-            if torch.cuda.device_count() < 2:
+            if self.parallel_mode in {"layer", "expert"} and self.gpu_placement == "split2" and torch.cuda.device_count() < 2:
                 raise RuntimeError(
-                    "Mixtral two-GPU loading requires at least 2 visible CUDA devices"
+                    "gpu_placement='split2' requires at least 2 visible CUDA devices because this "
+                    "mode explicitly splits model layers across cuda:0 and cuda:1."
+                )
+            if self.parallel_mode == "tensor" and torch.cuda.device_count() < 2:
+                raise RuntimeError(
+                    "parallel_mode='tensor' requires at least 2 visible CUDA devices."
                 )
 
         self.dataset_path = dataset_path
@@ -208,6 +260,28 @@ class SUT:
         self.sample_counter = 0
         self.sample_counter_lock = threading.Lock()
 
+    def _detect_prequantized_model(self):
+        if not self._is_local_model:
+            return False
+
+        config_path = Path(self.model_path) / "config.json"
+        if not config_path.exists():
+            return False
+
+        try:
+            with config_path.open("r", encoding="utf-8") as f:
+                config = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return False
+
+        quantization_config = config.get("quantization_config") or {}
+        return bool(
+            quantization_config.get("load_in_4bit")
+            or quantization_config.get("_load_in_4bit")
+            or quantization_config.get("load_in_8bit")
+            or quantization_config.get("_load_in_8bit")
+        )
+
     def _build_two_gpu_device_map(self, config):
         num_layers = getattr(config, "num_hidden_layers", None)
         if num_layers is None:
@@ -223,7 +297,174 @@ class SUT:
         device_map["lm_head"] = 1
         return device_map
 
+    def _build_single_gpu_device_map(self, config):
+        num_layers = getattr(config, "num_hidden_layers", None)
+        if num_layers is None:
+            raise RuntimeError("Model config does not expose num_hidden_layers")
+
+        device_map = {"model.embed_tokens": 0}
+        for layer_idx in range(num_layers):
+            device_map[f"model.layers.{layer_idx}"] = 0
+        device_map["model.norm"] = 0
+        device_map["lm_head"] = 0
+        return device_map
+
+    def _build_expert_parallel_device_map(self, config):
+        num_layers = getattr(config, "num_hidden_layers", None)
+        num_local_experts = getattr(config, "num_local_experts", None)
+        if num_layers is None:
+            raise RuntimeError("Model config does not expose num_hidden_layers")
+        if num_local_experts is None:
+            raise RuntimeError("Model config does not expose num_local_experts")
+        if num_local_experts < 2:
+            raise RuntimeError("Expert parallel requires at least 2 experts per layer")
+
+        device_map = {
+            "model.embed_tokens": 0,
+            "model.norm": 0,
+            "lm_head": 0,
+        }
+        split_expert_idx = num_local_experts // 2
+        for layer_idx in range(num_layers):
+            prefix = f"model.layers.{layer_idx}"
+            device_map[f"{prefix}.input_layernorm"] = 0
+            device_map[f"{prefix}.post_attention_layernorm"] = 0
+            device_map[f"{prefix}.self_attn"] = 0
+            device_map[f"{prefix}.block_sparse_moe.gate"] = 0
+            for expert_idx in range(num_local_experts):
+                device_map[f"{prefix}.block_sparse_moe.experts.{expert_idx}"] = (
+                    0 if expert_idx < split_expert_idx else 1
+                )
+        return device_map
+
+    def _patch_mixtral_expert_parallel_forward(self):
+        patched_blocks = 0
+        for module_name, module in self.model.named_modules():
+            if module.__class__.__name__ != "MixtralSparseMoeBlock":
+                continue
+
+            def expert_parallel_forward(block, hidden_states: torch.Tensor):
+                batch_size, sequence_length, hidden_dim = hidden_states.shape
+                if block.training and block.jitter_noise > 0:
+                    hidden_states = hidden_states * torch.empty_like(hidden_states).uniform_(
+                        1.0 - block.jitter_noise, 1.0 + block.jitter_noise
+                    )
+
+                hidden_states = hidden_states.view(-1, hidden_dim)
+                router_logits = block.gate(hidden_states)
+
+                routing_weights = F.softmax(router_logits, dim=1, dtype=torch.float)
+                routing_weights, selected_experts = torch.topk(routing_weights, block.top_k, dim=-1)
+                routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
+                routing_weights = routing_weights.to(hidden_states.dtype)
+
+                final_hidden_states = torch.zeros(
+                    (batch_size * sequence_length, hidden_dim),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+
+                expert_mask = torch.nn.functional.one_hot(
+                    selected_experts, num_classes=block.num_experts
+                ).permute(2, 1, 0)
+
+                for expert_idx in range(block.num_experts):
+                    expert_layer = block.experts[expert_idx]
+                    idx, top_x = torch.where(expert_mask[expert_idx])
+                    if top_x.numel() == 0:
+                        continue
+
+                    current_state = hidden_states[None, top_x].reshape(-1, hidden_dim)
+                    try:
+                        expert_device = next(expert_layer.parameters()).device
+                    except StopIteration:
+                        expert_device = current_state.device
+
+                    current_state = current_state.to(expert_device, non_blocking=True)
+                    current_routing_weights = routing_weights[top_x, idx, None].to(
+                        expert_device, non_blocking=True
+                    )
+                    current_hidden_states = expert_layer(current_state) * current_routing_weights
+
+                    final_hidden_states.index_add_(
+                        0,
+                        top_x,
+                        current_hidden_states.to(hidden_states.device, dtype=hidden_states.dtype),
+                    )
+
+                final_hidden_states = final_hidden_states.reshape(batch_size, sequence_length, hidden_dim)
+                return final_hidden_states, router_logits
+
+            module.forward = MethodType(expert_parallel_forward, module)
+            patched_blocks += 1
+
+        if patched_blocks == 0:
+            raise RuntimeError(
+                "parallel_mode='expert' was requested, but no MixtralSparseMoeBlock modules were found to patch."
+            )
+        log.info("Patched %d MixtralSparseMoeBlock modules for expert parallel cross-device routing", patched_blocks)
+
+    def _build_device_map(self, config):
+        if "cuda" not in str(self.device):
+            return None
+
+        if self.parallel_mode == "tensor":
+            return None
+
+        if self.parallel_mode == "expert":
+            if self.gpu_placement != "split2":
+                raise RuntimeError("parallel_mode='expert' requires gpu_placement='split2'")
+            return self._build_expert_parallel_device_map(config)
+
+        if self.parallel_mode == "layer":
+            if self.gpu_placement == "single":
+                return self._build_single_gpu_device_map(config)
+            if self.gpu_placement == "split2":
+                return self._build_two_gpu_device_map(config)
+        raise ValueError(f"Unsupported gpu_placement: {self.gpu_placement}")
+
+    def _build_quantization_config(self):
+        if self.quantization is None:
+            return None
+
+        if self.quantization == "bnb-8bit":
+            return BitsAndBytesConfig(load_in_8bit=True)
+
+        if self.quantization == "bnb-4bit":
+            return BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=torch.bfloat16,
+            )
+
+        raise ValueError(f"Unsupported quantization mode: {self.quantization}")
+
     def _validate_gpu_only_placement(self):
+        if self.parallel_mode == "tensor":
+            allowed_cuda_indices = tuple(range(torch.cuda.device_count()))
+            bad_tensors = []
+            for name, tensor in list(self.model.named_parameters()) + list(self.model.named_buffers()):
+                if tensor.is_meta or tensor.device.type != "cuda" or tensor.device.index not in allowed_cuda_indices:
+                    bad_tensors.append((name, str(tensor.device)))
+            if bad_tensors:
+                preview = bad_tensors[:20]
+                raise RuntimeError(
+                    f"Model still has non-GPU tensors after tensor parallel load (showing up to 20): {preview}"
+                )
+            log.info("Tensor parallel load validated across visible CUDA devices")
+            for device_idx in allowed_cuda_indices:
+                free_bytes, total_bytes = torch.cuda.mem_get_info(device_idx)
+                used_bytes = total_bytes - free_bytes
+                log.info(
+                    "GPU %d memory after model load: used %.2f GiB / %.2f GiB, free %.2f GiB",
+                    device_idx,
+                    used_bytes / (1024 ** 3),
+                    total_bytes / (1024 ** 3),
+                    free_bytes / (1024 ** 3),
+                )
+            return
+
         device_map = getattr(self.model, "hf_device_map", None)
         if not device_map:
             raise RuntimeError("Model does not expose an hf_device_map after loading")
@@ -238,11 +479,24 @@ class SUT:
                 placement = str(placement)
             normalized_map[module_name] = placement
 
-        bad_modules = {
-            name: dev
-            for name, dev in normalized_map.items()
-            if dev.startswith("cpu") or dev.startswith("disk")
-        }
+        if self.gpu_placement == "single":
+            allowed_cuda_indices = (0,)
+        else:
+            allowed_cuda_indices = tuple(range(torch.cuda.device_count()))
+        bad_modules = {}
+        for name, dev in normalized_map.items():
+            if dev.startswith("cpu") or dev.startswith("disk"):
+                bad_modules[name] = dev
+                continue
+            if dev.startswith("cuda:"):
+                try:
+                    device_idx = int(dev.split(":", 1)[1])
+                except ValueError:
+                    bad_modules[name] = dev
+                    continue
+                if device_idx not in allowed_cuda_indices:
+                    bad_modules[name] = dev
+
         if bad_modules:
             raise RuntimeError(
                 f"Unexpected CPU/disk offload in hf_device_map: {bad_modules}"
@@ -250,7 +504,7 @@ class SUT:
 
         bad_tensors = []
         for name, tensor in list(self.model.named_parameters()) + list(self.model.named_buffers()):
-            if tensor.is_meta or tensor.device.type != "cuda" or tensor.device.index not in (0, 1):
+            if tensor.is_meta or tensor.device.type != "cuda" or tensor.device.index not in allowed_cuda_indices:
                 bad_tensors.append((name, str(tensor.device)))
 
         if bad_tensors:
@@ -263,7 +517,7 @@ class SUT:
         for module_name in sorted(normalized_map):
             log.info("  %s -> %s", module_name, normalized_map[module_name])
 
-        for device_idx in (0, 1):
+        for device_idx in allowed_cuda_indices:
             free_bytes, total_bytes = torch.cuda.mem_get_info(device_idx)
             used_bytes = total_bytes - free_bytes
             log.info(
@@ -274,8 +528,208 @@ class SUT:
                 free_bytes / (1024 ** 3),
             )
 
+    def _gpu_profiler_query(self):
+        nvidia_smi = shutil.which("nvidia-smi")
+        if nvidia_smi is None:
+            raise RuntimeError("nvidia-smi is not available; cannot run GPU profiler")
+
+        query_fields = (
+            "index,timestamp,utilization.gpu,utilization.memory,"
+            "memory.used,memory.total,power.draw"
+        )
+        result = subprocess.run(
+            [
+                nvidia_smi,
+                f"--query-gpu={query_fields}",
+                "--format=csv,noheader,nounits",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        rows = []
+        sample_epoch = time.time()
+        for line in result.stdout.strip().splitlines():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) != 7:
+                continue
+            rows.append(
+                {
+                    "sample_epoch": sample_epoch,
+                    "gpu_index": int(parts[0]),
+                    "gpu_timestamp": parts[1],
+                    "utilization_gpu": float(parts[2]),
+                    "utilization_memory": float(parts[3]),
+                    "memory_used_mb": float(parts[4]),
+                    "memory_total_mb": float(parts[5]),
+                    "power_draw_w": float(parts[6]),
+                }
+            )
+        return rows
+
+    def _gpu_profiler_loop(self):
+        while not self._gpu_profiler_stop_event.is_set():
+            try:
+                self._gpu_profiler_samples.extend(self._gpu_profiler_query())
+            except Exception as exc:
+                log.warning("GPU profiler sampling failed: %s", exc)
+                break
+            self._gpu_profiler_stop_event.wait(self._gpu_profiler_interval_sec)
+
+    def _write_gpu_profile_outputs(self):
+        if not self._gpu_profiler_samples:
+            log.warning("GPU profiler collected no samples")
+            return
+
+        self._gpu_profile_dir.mkdir(parents=True, exist_ok=True)
+        csv_path = self._gpu_profile_dir / "gpu_profile.csv"
+        summary_path = self._gpu_profile_dir / "gpu_profile_summary.json"
+
+        with csv_path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(
+                f,
+                fieldnames=[
+                    "sample_epoch",
+                    "gpu_index",
+                    "gpu_timestamp",
+                    "utilization_gpu",
+                    "utilization_memory",
+                    "memory_used_mb",
+                    "memory_total_mb",
+                    "power_draw_w",
+                ],
+            )
+            writer.writeheader()
+            writer.writerows(self._gpu_profiler_samples)
+
+        per_gpu = {}
+        per_sample = {}
+        for row in self._gpu_profiler_samples:
+            gpu_idx = row["gpu_index"]
+            per_gpu.setdefault(gpu_idx, []).append(row)
+            per_sample.setdefault(row["sample_epoch"], {})[gpu_idx] = row
+
+        summary = {
+            "sample_count": len(per_sample),
+            "interval_sec": self._gpu_profiler_interval_sec,
+            "gpus": {},
+            "overlap": {
+                "both_gpus_busy_samples": 0,
+                "single_gpu_busy_samples": 0,
+                "idle_samples": 0,
+                "busy_threshold_utilization_gpu": 10.0,
+            },
+        }
+
+        busy_threshold = summary["overlap"]["busy_threshold_utilization_gpu"]
+        for gpu_idx, rows in sorted(per_gpu.items()):
+            util_values = [row["utilization_gpu"] for row in rows]
+            mem_values = [row["memory_used_mb"] for row in rows]
+            power_values = [row["power_draw_w"] for row in rows]
+            summary["gpus"][str(gpu_idx)] = {
+                "avg_utilization_gpu": round(sum(util_values) / len(util_values), 2),
+                "max_utilization_gpu": round(max(util_values), 2),
+                "avg_memory_used_mb": round(sum(mem_values) / len(mem_values), 2),
+                "max_memory_used_mb": round(max(mem_values), 2),
+                "avg_power_draw_w": round(sum(power_values) / len(power_values), 2),
+                "max_power_draw_w": round(max(power_values), 2),
+            }
+
+        for gpu_rows in per_sample.values():
+            busy_gpu_count = sum(
+                1
+                for row in gpu_rows.values()
+                if row["utilization_gpu"] >= busy_threshold
+            )
+            if busy_gpu_count >= 2:
+                summary["overlap"]["both_gpus_busy_samples"] += 1
+            elif busy_gpu_count == 1:
+                summary["overlap"]["single_gpu_busy_samples"] += 1
+            else:
+                summary["overlap"]["idle_samples"] += 1
+
+        sample_count = max(summary["sample_count"], 1)
+        summary["overlap"]["both_gpus_busy_ratio"] = round(
+            summary["overlap"]["both_gpus_busy_samples"] / sample_count, 4
+        )
+        summary["overlap"]["single_gpu_busy_ratio"] = round(
+            summary["overlap"]["single_gpu_busy_samples"] / sample_count, 4
+        )
+        summary["overlap"]["idle_ratio"] = round(
+            summary["overlap"]["idle_samples"] / sample_count, 4
+        )
+
+        with summary_path.open("w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+
+        plot_path = self._gpu_profile_dir / "gpu_profile.png"
+        self._write_gpu_profile_plot(per_gpu, plot_path)
+
+        log.info("GPU profiler CSV written to %s", csv_path)
+        log.info("GPU profiler summary written to %s", summary_path)
+        log.info("GPU profiler plot written to %s", plot_path)
+        log.info("GPU overlap summary: %s", summary["overlap"])
+
+    def _write_gpu_profile_plot(self, per_gpu, plot_path):
+        fig, axes = plt.subplots(2, 1, figsize=(14, 8), sharex=True)
+
+        for gpu_idx, rows in sorted(per_gpu.items()):
+            ordered_rows = sorted(rows, key=lambda row: row["sample_epoch"])
+            base_time = ordered_rows[0]["sample_epoch"]
+            rel_time = [row["sample_epoch"] - base_time for row in ordered_rows]
+            gpu_util = [row["utilization_gpu"] for row in ordered_rows]
+            mem_used_gb = [row["memory_used_mb"] / 1024.0 for row in ordered_rows]
+
+            axes[0].plot(rel_time, gpu_util, label=f"GPU {gpu_idx}")
+            axes[1].plot(rel_time, mem_used_gb, label=f"GPU {gpu_idx}")
+
+        axes[0].set_title("GPU Utilization During Benchmark")
+        axes[0].set_ylabel("GPU Utilization (%)")
+        axes[0].set_ylim(0, 100)
+        axes[0].grid(True, alpha=0.3)
+        axes[0].legend()
+
+        axes[1].set_title("GPU Memory Usage During Benchmark")
+        axes[1].set_xlabel("Time Since First Sample (s)")
+        axes[1].set_ylabel("Memory Used (GiB)")
+        axes[1].grid(True, alpha=0.3)
+        axes[1].legend()
+
+        fig.tight_layout()
+        fig.savefig(plot_path, dpi=150)
+        plt.close(fig)
+
+    def _start_gpu_profiler(self):
+        if not self._gpu_profiler_enabled:
+            return
+
+        self._gpu_profiler_stop_event.clear()
+        self._gpu_profiler_samples = []
+        self._gpu_profiler_thread = threading.Thread(
+            target=self._gpu_profiler_loop,
+            name="gpu-profiler",
+            daemon=True,
+        )
+        self._gpu_profiler_thread.start()
+        log.info(
+            "GPU profiler started: interval=%.2fs output_dir=%s",
+            self._gpu_profiler_interval_sec,
+            self._gpu_profile_dir,
+        )
+
+    def _stop_gpu_profiler(self):
+        if self._gpu_profiler_thread is None:
+            return
+
+        self._gpu_profiler_stop_event.set()
+        self._gpu_profiler_thread.join()
+        self._gpu_profiler_thread = None
+        self._write_gpu_profile_outputs()
+
     def start(self):
         # Create worker threads
+        self._start_gpu_profiler()
         for j in range(self.num_workers):
             worker = threading.Thread(target=self.process_queries)
             worker.start()
@@ -288,6 +742,7 @@ class SUT:
         for worker in self.worker_threads:
             worker.join()
 
+        self._stop_gpu_profiler()
         if self.test_progress is not None:
             self.test_progress.close()
 
@@ -301,8 +756,7 @@ class SUT:
 
             query_ids = [q.index for q in qitem]
 
-            fname = "q" + "_".join([str(i) for i in query_ids])
-            fname = f"run_outputs/{fname}.pkl"
+            fname = build_query_cache_path(query_ids)
             _p = Path(fname)
             if self.use_cached_outputs and _p.exists():
                 # Read cache
@@ -410,18 +864,29 @@ class SUT:
             self.tokenizer.pad_token = self.tokenizer.eos_token
             stage_bar.update(1)
 
-            device_map = self._build_two_gpu_device_map(config)
+            device_map = self._build_device_map(config)
+            quantization_config = self._build_quantization_config()
             stage_bar.set_description("Loading shards")
+            load_kwargs = {
+                "config": config,
+                "low_cpu_mem_usage": True,
+                "trust_remote_code": True,
+                "use_safetensors": True,
+                "local_files_only": local_files_only,
+                "attn_implementation": attn_implementation,
+            }
+            if device_map is not None:
+                load_kwargs["device_map"] = device_map
+            if self.parallel_mode == "tensor":
+                load_kwargs["tp_plan"] = "auto"
+            if quantization_config is None and not getattr(config, "quantization_config", None):
+                load_kwargs["torch_dtype"] = self.amp_dtype
+            elif quantization_config is not None:
+                load_kwargs["quantization_config"] = quantization_config
+
             self.model = AutoModelForCausalLM.from_pretrained(
                 model_path,
-                config=config,
-                torch_dtype=torch.bfloat16,
-                low_cpu_mem_usage=True,
-                device_map=device_map,
-                trust_remote_code=True,
-                use_safetensors=True,
-                local_files_only=local_files_only,
-                attn_implementation=attn_implementation,
+                **load_kwargs,
             )
             stage_bar.update(1)
 
@@ -432,6 +897,9 @@ class SUT:
             except BaseException:
                 pass
 
+            if self.parallel_mode == "expert":
+                self._patch_mixtral_expert_parallel_forward()
+
             stage_bar.set_description("Validating placement")
             self._validate_gpu_only_placement()
             stage_bar.update(1)
@@ -439,6 +907,17 @@ class SUT:
         print("Loaded model")
         print("Loaded tokenizer")
         print(f"Attention implementation: {self.model.config._attn_implementation}")
+        print(f"Quantization: {self.quantization or 'none'}")
+        if "cuda" in str(self.device):
+            print(f"Parallel mode: {self.parallel_mode}")
+            if self.parallel_mode == "tensor":
+                print("Placement: transformers tp_plan=auto across visible CUDA devices")
+            elif self.parallel_mode == "expert":
+                print("Placement: expert split with self-attn/router on cuda:0 and experts split across cuda:0/cuda:1")
+            elif self.gpu_placement == "single":
+                print("Placement: single GPU on cuda:0")
+            else:
+                print("Placement: explicit two-GPU split across cuda:0 and cuda:1")
 
     def get_sut(self):
         self.sut = lg.ConstructSUT(self.issue_queries, self.flush_queries)
@@ -478,6 +957,7 @@ class SUTServer(SUT):
         total_sample_count=24576,
         dataset_path=None,
         workers=1,
+        quantization=None,
         **kwargs,
     ):
 
@@ -488,11 +968,14 @@ class SUTServer(SUT):
             total_sample_count=total_sample_count,
             dataset_path=dataset_path,
             workers=workers,
+            quantization=quantization,
+            **kwargs,
         )
 
         self.first_token_queue = queue.Queue()
 
     def start(self):
+        self._start_gpu_profiler()
 
         # Create worker threads
         for j in range(self.num_workers):
@@ -531,9 +1014,26 @@ class SUTServer(SUT):
             if qitem is None:
                 break
 
-            input_dataset = [self.data_object.dataset_names[qitem.index]]
+            qitems = [qitem]
+            saw_stop_sentinel = False
+            while len(qitems) < self.batch_size:
+                try:
+                    pending_item = self.query_queue.get_nowait()
+                except queue.Empty:
+                    break
 
-            batch_texts = [self.data_object.input_texts[qitem.index]]
+                if pending_item is None:
+                    saw_stop_sentinel = True
+                    break
+
+                qitems.append(pending_item)
+
+            if saw_stop_sentinel:
+                self.query_queue.put(None)
+
+            input_dataset = [self.data_object.dataset_names[item.index] for item in qitems]
+
+            batch_texts = [self.data_object.input_texts[item.index] for item in qitems]
             batch_ids = self.tokenizer.batch_encode_plus(
                 batch_texts, return_tensors="pt", padding=True)
             batch_ids = batch_ids.to(self.device)
@@ -541,12 +1041,12 @@ class SUTServer(SUT):
 
             # TODO: This PoC is super slow with significant overhead. Best to
             # create a patch to `generate`
-            tokens_cache = []
+            tokens_cache = [[] for _ in qitems]
             tokens_streamer = FirstTokenStreamer(
                 self.first_token_queue,
                 tokens_cache=tokens_cache,
                 is_first_token=True,
-                response_ids=[qitem.id],
+                response_ids=[item.id for item in qitems],
             )
 
             _ = self.model.generate(
@@ -557,28 +1057,37 @@ class SUTServer(SUT):
             )
 
             output_tokens = tokens_streamer.get_out_tokens()
+            max_output_len = max((len(tokens) for tokens in output_tokens), default=0)
+            padded_output_tokens = [
+                tokens + [0] * (max_output_len - len(tokens))
+                for tokens in output_tokens
+            ]
             processed_output = self.data_object.postProcess(
-                torch.tensor([output_tokens], dtype=torch.int64),
+                torch.tensor(padded_output_tokens, dtype=torch.int64),
                 length=0,
-                query_id_list=[qitem.index],
+                query_id_list=[item.index for item in qitems],
                 dataset_list=input_dataset,
             )
-            n_tokens = len(processed_output[0])
-            response_array = array.array(
-                "B", np.array(processed_output[0], np.int32).tobytes()
-            )
-            bi = response_array.buffer_info()
-            response = [
-                lg.QuerySampleResponse(
-                    qitem.id,
-                    bi[0],
-                    bi[1],
-                    n_tokens)]
-            lg.QuerySamplesComplete(response)
+            responses = []
+            for item, sample_output in zip(qitems, processed_output):
+                n_tokens = len(sample_output)
+                response_array = array.array(
+                    "B", np.array(sample_output, np.int32).tobytes()
+                )
+                bi = response_array.buffer_info()
+                responses.append(
+                    lg.QuerySampleResponse(
+                        item.id,
+                        bi[0],
+                        bi[1],
+                        n_tokens,
+                    )
+                )
+            lg.QuerySamplesComplete(responses)
 
     def issue_queries(self, query_samples):
-
-        self.query_queue.put(query_samples[0])
+        for sample in query_samples:
+            self.query_queue.put(sample)
 
     def stop(self):
         for _ in range(self.num_workers):
@@ -587,5 +1096,6 @@ class SUTServer(SUT):
         for worker in self.worker_threads:
             worker.join()
 
+        self._stop_gpu_profiler()
         self.first_token_queue.put(None)
         self.ft_response_thread.join()
